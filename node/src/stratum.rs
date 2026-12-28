@@ -2788,10 +2788,8 @@ impl Notifier {
                     let connection_entry = match connection_entry {
                         Some(entry) => entry,
                         None => {
-                            error!(peer = %new_downstream_addr, "Mining peer not found in connection mapping");
-                            return Err(StratumErrors::PeerNotFoundInConnectionMapping {
-                                peer_addr: new_downstream_addr,
-                            });
+                            warn!(peer = %new_downstream_addr, "Mining peer not found in connection mapping");
+                            continue;
                         }
                     };
                     let connection_id_hex = format!("{:x}", connection_entry.connection_id);
@@ -2914,7 +2912,7 @@ impl Notifier {
                                 error = %error,
                                 "Error occurred while fetching the job notification"
                             );
-                            return Err(error);
+                            continue;
                         }
                     };
                     match connection_entry.sender.send(job_notification).await {
@@ -2931,11 +2929,12 @@ impl Notifier {
                             );
                         }
                         Err(error) => {
-                            return Err(StratumErrors::NotifyMessageNotSent {
-                                error: error.to_string(),
-                                msg: error.0,
-                                msg_type: "LatestTemplateSent".to_string(),
-                            })
+                            error!(
+                                connection_id = %connection_id_hex,
+                                peer = %new_downstream_addr,
+                                error = %error,
+                                "Failed to send job to new miner"
+                            );
                         }
                     }
                 }
@@ -5442,6 +5441,105 @@ mod test {
             template_ready_at, sent_at,
             "instant must not be re-derived after the channel hop"
         );
+    }
+
+    /// A miner that disconnects before receiving its initial template must not
+    /// stop the notifier from delivering later jobs to the remaining miners.
+    #[tokio::test]
+    async fn notifier_survives_single_miner_disconnect() {
+        let coinbase = Transaction {
+            version: bitcoin::blockdata::transaction::Version::TWO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::from_bytes(EXTRANONCE_SEPARATOR.to_vec()),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(0),
+                script_pubkey: ScriptBuf::new(),
+            }],
+            lock_time: LockTime::ZERO,
+        };
+        let template = BlockTemplate {
+            transactions: vec![coinbase],
+            ..Default::default()
+        };
+        let broadcast_template = BlockTemplate {
+            curtime: template.curtime + 1,
+            ..template.clone()
+        };
+
+        // Case 1: "gone" was removed from the mapping (PeerNotFoundInConnectionMapping).
+        // Case 2: "gone" is still mapped but its receiver is dropped (NotifyMessageNotSent).
+        for remove_from_mapping in [true, false] {
+            let mut mapping = ConnectionMapping::new();
+            let (control_tx, _control_rx) = mpsc::channel(1);
+            let (gone_tx, gone_rx) = mpsc::channel(DOWNSTREAM_CHANNEL_CAPACITY);
+            let (live_tx, mut live_rx) = mpsc::channel(DOWNSTREAM_CHANNEL_CAPACITY);
+            mapping.new_connection("gone".to_string(), 1, gone_tx, control_tx.clone());
+            mapping.new_connection("live".to_string(), 2, live_tx, control_tx);
+
+            let (notify_tx, notify_rx) = mpsc::channel::<NotifyCmd>(2);
+            notify_tx
+                .send(NotifyCmd::SendLatestTemplateToNewDownstream {
+                    new_downstream_addr: "gone".to_string(),
+                    requested_at: Instant::now(),
+                })
+                .await
+                .unwrap();
+
+            drop(gone_rx);
+            if remove_from_mapping {
+                mapping.remove_peer("gone");
+            }
+
+            notify_tx
+                .send(NotifyCmd::SendToAll {
+                    template: broadcast_template.clone(),
+                    merkle_branch_coinbase: vec![],
+                    template_id: TemplateId::Braidpool(2),
+                    template_ready_at: Instant::now(),
+                })
+                .await
+                .unwrap();
+            drop(notify_tx);
+
+            let job_store = Arc::new(Mutex::new(GlobalJobStore::new(
+                crate::GLOBAL_JOB_STORE_CAPACITY,
+            )));
+            let mut notifier = Notifier::new(notify_rx, job_store);
+            let mut latest_template = Arc::new(Mutex::new(template.clone()));
+            let mut latest_merkle_branch = Arc::new(Mutex::new(vec![]));
+            let latest_template_id = Arc::new(Mutex::new(TemplateId::Braidpool(1)));
+
+            let result = notifier
+                .run_notifier(
+                    Arc::new(RwLock::new(mapping)),
+                    &mut latest_template,
+                    &mut latest_merkle_branch,
+                    latest_template_id,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                result.is_ok(),
+                "notifier must survive a miner disconnect (removed={}): {:?}",
+                remove_from_mapping,
+                result
+            );
+
+            let msg = live_rx
+                .try_recv()
+                .expect("live miner must receive the broadcast job");
+            let notification: Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(notification["method"], "mining.notify");
+            assert_eq!(
+                notification["params"][7],
+                format!("{:08x}", broadcast_template.curtime)
+            );
+        }
     }
 }
 
